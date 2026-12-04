@@ -35,21 +35,28 @@ internal static class Jester
 
     private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(6) };
     private static readonly TimeSpan PollInterval = TimeSpan.FromMilliseconds(700);
-    private static readonly TimeSpan ReplyTimeout = TimeSpan.FromSeconds(8);
+    /// <summary>Großzügig: der Jester wird notfalls noch nach dem Intro-Beginn gewählt (siehe LatePickWindow).</summary>
+    private static readonly TimeSpan ReplyTimeout = TimeSpan.FromSeconds(20);
     private static readonly TimeSpan MaxLinkedAge = TimeSpan.FromMinutes(2);
 
     /// <summary>Nach dem Rauswurf: erst Geister-Rollen setzen, dann (in Ruhe, damit sie sicher ankommen) Spielende.</summary>
     private const float SwapDelay = 0.3f;
     private const float EndDelay = 1.2f;
 
+    /// <summary>Kam die Antwort des Bots erst nach dem Intro-Beginn, wird bis so lange danach noch gewählt (Sekunden).</summary>
+    private const float LatePickWindow = 20f;
+
     // Zwischen Hintergrund-Abruf und Spiel-Thread geteilt
     private static readonly object Lock = new();
     private static int _generation;
     private static List<string>? _linked;
     private static DateTime _linkedAt;
+    private static bool _fetching;
 
     // Nur auf dem Spiel-Thread
     private static byte? _jester;
+    private static bool _pickPending;
+    private static float _pickUntil;
     private static bool _winPending;
     private static float _swapAt, _endAt;
     private static bool _swapped, _ended;
@@ -72,6 +79,7 @@ internal static class Jester
         {
             _generation++;
             _linked = null;
+            _fetching = false;
         }
         if (!Usable() || GameData.Instance == null) return;
         var url = RoundUploader.WebhookUrl;
@@ -88,7 +96,11 @@ internal static class Jester
         if (players.Count == 0) return;
 
         int generation;
-        lock (Lock) generation = _generation;
+        lock (Lock)
+        {
+            generation = _generation;
+            _fetching = true;
+        }
         Task.Run(() => FetchLinkedAsync(RoleWishes.BaseUrl(url), token, players, generation));
     }
 
@@ -107,6 +119,8 @@ internal static class Jester
             using (var json = JsonDocument.Parse(await posted.Content.ReadAsStringAsync()))
                 messageId = json.RootElement.GetProperty("id").GetString() ?? "";
             var messageUrl = $"{url}/messages/{messageId}";
+            var unanswered = false; // Nachricht steht noch unverändert da = der Bot hat sie nicht bearbeitet
+            var gone = false;       // Nachricht weg = der Bot hat sie gelöscht statt zu antworten
             try
             {
                 var deadline = DateTime.UtcNow + ReplyTimeout;
@@ -119,10 +133,12 @@ internal static class Jester
                         await Task.Delay(RoleWishes.RetryAfter(response));
                         continue;
                     }
+                    gone = response.StatusCode == HttpStatusCode.NotFound;
                     if (!response.IsSuccessStatusCode) continue;
                     string? content;
                     using (var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync()))
                         content = json.RootElement.TryGetProperty("content", out var c) ? c.GetString() : null;
+                    unanswered = content == request;
                     var reply = WishCrypto.Open(Reply, content, token);
                     if (reply == null) continue;
 
@@ -141,7 +157,11 @@ internal static class Jester
                     CrewStatsPlugin.Logger.LogInfo($"Jester: {linked.Count} verknüpfte Spieler in der Lobby.");
                     return;
                 }
-                CrewStatsPlugin.Logger.LogWarning("Jester: keine Antwort vom Bot (läuft er? neuer Bot nötig) – diese Runde ohne Jester.");
+                CrewStatsPlugin.Logger.LogWarning(
+                    unanswered ? "Jester: der Bot hat die Anfrage nicht beantwortet – er kennt den Jester-Modus wohl noch nicht " +
+                                 "(neuen Bot ab 27.11.2026 aufs Panel laden). Diese Runde ohne Jester."
+                    : gone ? "Jester: der Bot hat die Anfrage gelöscht statt zu antworten (Webhook-URL aus /mod-setup aktuell?). Diese Runde ohne Jester."
+                    : "Jester: keine Antwort vom Bot (läuft er?) – diese Runde ohne Jester.");
             }
             finally
             {
@@ -159,6 +179,13 @@ internal static class Jester
         {
             CrewStatsPlugin.Logger.LogWarning($"Jester: Abruf fehlgeschlagen: {exc.Message}");
         }
+        finally
+        {
+            lock (Lock)
+            {
+                if (generation == _generation) _fetching = false;
+            }
+        }
     }
 
     // ==========================================
@@ -169,16 +196,35 @@ internal static class Jester
     public static void OnGameStart()
     {
         ResetRound();
+        if (!Usable()) return;
+        bool waiting;
+        lock (Lock) waiting = _linked == null && _fetching;
+        if (waiting)
+        {
+            // Der Bot hat noch nicht geantwortet (Discord ist manchmal langsamer als der Countdown): gleich nachholen
+            _pickPending = true;
+            _pickUntil = Time.time + LatePickWindow;
+            CrewStatsPlugin.Logger.LogInfo("Jester: Antwort des Bots steht noch aus – wird nachgeholt.");
+            return;
+        }
+        TryPick();
+    }
+
+    /// <summary>Jester wählen, sobald die Antwort des Bots da ist. false = noch keine Antwort.</summary>
+    private static bool TryPick()
+    {
         List<string>? linked;
         bool fresh;
         lock (Lock)
         {
             linked = _linked;
+            if (linked == null && _fetching) return false;
             fresh = linked != null && DateTime.UtcNow - _linkedAt <= MaxLinkedAge;
             _linked = null;
+            _fetching = false;
             _generation++;
         }
-        if (!Usable() || !fresh || linked == null) return;
+        if (!Usable() || !fresh || linked == null) return true;
 
         var players = new List<JesterRules.Candidate>();
         foreach (var control in PlayerControl.AllPlayerControls.ToArray())
@@ -190,14 +236,16 @@ internal static class Jester
         var pick = JesterRules.Pick(players, linked, CrewStatsPlugin.JesterChance.Value, RandomNumberGenerator.GetInt32);
         if (pick == null)
         {
-            CrewStatsPlugin.Logger.LogInfo("Jester: diese Runde keiner (Chance, zu wenige Crewmates oder niemand verknüpft).");
-            return;
+            CrewStatsPlugin.Logger.LogInfo(
+                $"Jester: diese Runde keiner (Chance, zu wenige Crewmates oder niemand verknüpft – {linked.Count} verknüpft).");
+            return true;
         }
         _jester = pick;
         var friendCode = players.First(p => p.PlayerId == pick.Value).FriendCode;
         var lobby = GameCode.IntToGameName(AmongUsClient.Instance.GameId) ?? "";
         SendPick(JesterRules.Normalize(friendCode), lobby);
         CrewStatsPlugin.Logger.LogInfo("Jester: gewählt, der Bot schickt ihm eine DM (wer es ist, steht nicht im Log).");
+        return true;
     }
 
     private static void SendPick(string friendCode, string lobby)
@@ -243,6 +291,25 @@ internal static class Jester
     /// <summary>HudManager.Update.</summary>
     public static void Tick()
     {
+        if (_pickPending)
+        {
+            var meeting = MeetingHud.Instance != null;
+            if (meeting || Time.time > _pickUntil)
+            {
+                _pickPending = false;
+                lock (Lock)
+                {
+                    _linked = null;
+                    _fetching = false;
+                    _generation++;
+                }
+                CrewStatsPlugin.Logger.LogWarning("Jester: Antwort des Bots kam zu spät – diese Runde ohne Jester.");
+            }
+            else if (TryPick())
+            {
+                _pickPending = false;
+            }
+        }
         if (!_winPending || _ended) return;
         if (!_swapped && Time.time >= _swapAt)
         {
@@ -311,6 +378,7 @@ internal static class Jester
     public static void ResetRound()
     {
         _jester = null;
+        _pickPending = false;
         _winPending = false;
         _swapped = false;
         _ended = false;
@@ -324,6 +392,7 @@ internal static class Jester
         lock (Lock)
         {
             _linked = null;
+            _fetching = false;
             _generation++;
         }
     }
