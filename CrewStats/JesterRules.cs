@@ -19,10 +19,17 @@ internal static class JesterRules
     /// <summary>Mindestens so viele Crewmates (inkl. Jester) – sonst wäre der Jester zu leicht zu erraten.</summary>
     public const int MinCrewmates = 3;
 
-    public sealed record Candidate(byte PlayerId, string FriendCode, bool Crewmate);
+    /// <summary>
+    /// Crew-Rollen, die nie Jester werden (zählen aber als Crewmate): der Judge kann im Meeting per Chat-Befehl jemanden
+    /// sofort hinrichten – als Jester wüsste er, dass er sich selbst rauswählen lassen will (Kilian, 01.01.2027).
+    /// </summary>
+    public static readonly IReadOnlySet<string> ExcludedRoles = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "Judge" };
+
+    /// <param name="Role">Spiel-Rolle (RoleTypes-Name, z.B. "Judge"), leer = unbekannt.</param>
+    public sealed record Candidate(byte PlayerId, string FriendCode, bool Crewmate, string Role = "");
 
     /// <summary>
-    /// Jester der Runde oder null: nur Crewmates, nur mit Discord verknüpft (sonst erführe er es nie),
+    /// Jester der Runde oder null: nur Crewmates (ohne <see cref="ExcludedRoles"/>), nur mit Discord verknüpft (sonst erführe er es nie),
     /// Chance in Prozent. <paramref name="random"/>(n) liefert gleichverteilt 0 … n-1 (echter Zufall).
     /// </summary>
     public static byte? Pick(IReadOnlyList<Candidate> players, IReadOnlyCollection<string> linked, int chancePercent, Func<int, int> random)
@@ -30,7 +37,9 @@ internal static class JesterRules
         var crew = players.Where(p => p.Crewmate).ToList();
         if (crew.Count < MinCrewmates) return null;
         var linkedSet = new HashSet<string>(linked.Select(Normalize));
-        var candidates = crew.Where(p => linkedSet.Contains(Normalize(p.FriendCode))).ToList();
+        var candidates = crew
+            .Where(p => !ExcludedRoles.Contains(p.Role ?? "") && linkedSet.Contains(Normalize(p.FriendCode)))
+            .ToList();
         if (candidates.Count == 0) return null;
         var chance = Math.Clamp(chancePercent, 0, 100);
         if (chance < 100 && random(100) >= chance) return null;

@@ -33,6 +33,25 @@ public class JesterRulesTests
     }
 
     [Fact]
+    public void Judge_wird_nie_Jester_zaehlt_aber_als_Crewmate()
+    {
+        var lobby = new List<JesterRules.Candidate>
+        {
+            new(0, "imp#1", false, "Impostor"),
+            new(1, "judge#1", true, "Judge"),
+            new(2, "crew#2", true, "Crewmate"),
+            new(3, "eng#3", true, "Engineer"),
+        };
+        var linked = new[] { "judge#1", "crew#2", "eng#3" };
+        var picks = new HashSet<byte?>();
+        for (var i = 0; i < 6; i++) picks.Add(JesterRules.Pick(lobby, linked, 100, n => i % n));
+        Assert.Equal(new HashSet<byte?> { 2, 3 }, picks);
+        // Nur der Judge verknüpft → kein Jester; der Judge zählt trotzdem zu den 3 nötigen Crewmates
+        Assert.Null(JesterRules.Pick(lobby, new[] { "judge#1" }, 100, _ => 0));
+        Assert.Equal((byte)2, JesterRules.Pick(lobby, new[] { "crew#2" }, 100, _ => 0));
+    }
+
+    [Fact]
     public void Chance_entscheidet_ob_es_einen_Jester_gibt()
     {
         var linked = new[] { "a#1" };

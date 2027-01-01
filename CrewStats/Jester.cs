@@ -17,7 +17,7 @@ namespace CrewStats;
 /// alle anderen spielen ohne Mod. Mit The Other Roles ist er aus (TOR hat einen eigenen Jester).
 ///   1. Start-Knopf: die Mod fragt den Bot (verschlüsselt, wie bei den Rollenwünschen), wer in der Lobby mit
 ///      Discord verknüpft ist – nur die können erfahren, dass sie Jester sind.
-///   2. Intro: ein zufälliger verknüpfter Crewmate wird Jester (echter Zufall, Chance [Jester] Chance). Der Bot
+///   2. Intro: ein zufälliger verknüpfter Crewmate (nie der Judge) wird Jester (echter Zufall, Chance [Jester] Chance). Der Bot
 ///      schickt ihm eine DM. Im Spiel bleibt er Crewmate; der Host sieht nicht, wer es ist (auch nicht im Log).
 ///   3. Wird der Jester rausgewählt, endet das Spiel und nur er gewinnt: andere Spielenden sind kurz gesperrt, der
 ///      Host gibt dem Jester die Geister-Rolle der Impostor und allen Impostorn die der Crew (dieselben Rollen,
@@ -231,7 +231,8 @@ internal static class Jester
         {
             var info = control != null ? control.Data : null;
             if (info == null || info.Disconnected || info.Role == null) continue;
-            players.Add(new JesterRules.Candidate(control!.PlayerId, info.FriendCode ?? "", !info.Role.IsImpostor));
+            players.Add(new JesterRules.Candidate(
+                control!.PlayerId, info.FriendCode ?? "", !info.Role.IsImpostor, info.RoleType.ToString()));
         }
         var pick = JesterRules.Pick(players, linked, CrewStatsPlugin.JesterChance.Value, RandomNumberGenerator.GetInt32);
         if (pick == null)
